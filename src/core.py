@@ -607,21 +607,97 @@ class Restoration:
 	""" LANG """
 	def _restore_lang(self, filepath: Path, type_: FileType):
 		def _process(**kwargs) -> "FileContent":
+			original: list[str] = kwargs["original"]
 			download: list[dict] = kwargs["download"]
 
-			result = []
-			for line in download:
-				if line["key"].startswith("BLANK"):
-					result.append("\n")
+			# 按 key 建索引，供普通键值对词条使用
+			download_by_key = {item["key"]: item for item in download}
+
+			# 按 context 第一行的数字行号建索引，供空行、注释、杂项词条使用
+			download_by_context: dict[int, dict] = {}
+			for item in download:
+				first_line = str(item.get("context", "")).split("\n", 1)[0].strip()
+				if first_line.isdigit():
+					download_by_context.setdefault(int(first_line), item)
+
+			def _line_ending(line: str) -> str:
+				if line.endswith("\r\n"):
+					return "\r\n"
+				if line.endswith("\n"):
+					return "\n"
+				if line.endswith("\r"):
+					return "\r"
+				return ""
+
+			result: list[str] = []
+			consumed_keys: set[str] = set()
+
+			for idx, line in enumerate(original):
+				ending = _line_ending(line)
+				stripped = line.strip()
+
+				if not stripped:  # 空行：原样保留
+					result.append(line)
+					consumed_keys.add(f"BLANK-{idx}")
 					continue
 
-				if line["key"].startswith("COMMENT") or line["key"].startswith("MISC"):
-					result.append((line['translation'] or line['original']).rstrip("\n") + "\n" or line["original"])
+				if "=" not in stripped and stripped.startswith("#"):  # 注释：按行号查 context 序号
+					item = download_by_context.get(idx)
+					if item is not None and item["key"].startswith(("COMMENT-", "MISC-")):
+						result.append((item["translation"] or item["original"]).rstrip("\r\n") + ending)
+					else:
+						result.append(line)
+					consumed_keys.add(f"COMMENT-{idx}")
 					continue
 
-				result.append(
-					f"{line['key']}={line['translation'] or line['original']}".rstrip("\n") + "\n"
-				)
+				if "=" not in stripped:  # 杂项行：同样按行号查 context 序号
+					item = download_by_context.get(idx)
+					if item is not None and item["key"].startswith(("COMMENT-", "MISC-")):
+						result.append((item["translation"] or item["original"]).rstrip("\r\n") + ending)
+					else:
+						result.append(line)
+					consumed_keys.add(f"MISC-{idx}")
+					continue
+
+				# 普通键值对：按 key 查译文，没有译文时保留原行
+				key = stripped.split("=", 1)[0]
+				consumed_keys.add(key)
+				item = download_by_key.get(key)
+				if item is not None and item["translation"]:
+					result.append(f"{key}={item['translation']}".rstrip("\r\n") + ending)
+				else:
+					result.append(line)
+
+			# 收集原文件中不存在的额外词条，按 reference → translation → 其他 分组追加到末尾
+			extra_reference: list[dict] = []
+			extra_translation: list[dict] = []
+			extra_other: list[dict] = []
+			for item in download:
+				key = item["key"]
+				if key in consumed_keys:
+					continue
+				if key.startswith(("BLANK-", "COMMENT-", "MISC-")):
+					continue
+
+				context_first_line = str(item.get("context", "")).split("\n", 1)[0].strip()
+				if context_first_line.startswith("Additional in reference"):
+					extra_reference.append(item)
+				elif context_first_line.startswith("Additional in translation"):
+					extra_translation.append(item)
+				else:
+					extra_other.append(item)
+
+			if extra_reference or extra_translation or extra_other:
+				if result and not result[-1].endswith(("\n", "\r")):
+					result[-1] += "\n"
+
+			for item in extra_reference + extra_translation + extra_other:
+				value = item["translation"] or item["original"]
+				if item["original"] == "MISSING" and not item["translation"]:
+					logger.bind(filepath=filepath).warning(f"Extra key has no translation, skipped: {item['key']}")
+					continue
+				result.append(f"{item['key']}={value}".rstrip("\r\n") + "\n")
+
 			return result
 
 		return self._restore_general(
