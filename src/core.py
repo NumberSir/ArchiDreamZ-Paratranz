@@ -152,8 +152,12 @@ class Conversion:
 					key = f"BLANK-{idx}"
 					value = line
 
-				elif "=" not in line:  # comment / misc
-					key = f"COMMENT-{idx}" if line.startswith("#") else f"MISC-{idx}"
+				elif line.startswith("#"):  # comment
+					key = f"COMMENT-{idx}"
+					value = line
+
+				elif "=" not in line:  # misc
+					key = f"MISC-{idx}"
 					value = line
 
 				else:  # normal
@@ -641,7 +645,7 @@ class Restoration:
 					consumed_keys.add(f"BLANK-{idx}")
 					continue
 
-				if "=" not in stripped and stripped.startswith("#"):  # 注释：按行号查 context 序号
+				if stripped.startswith("#"):  # 注释：按行号查 context 序号
 					item = download_by_context.get(idx)
 					if item is not None and item["key"].startswith(("COMMENT-", "MISC-")):
 						result.append((item["translation"] or item["original"]).rstrip("\r\n") + ending)
