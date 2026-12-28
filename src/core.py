@@ -12,6 +12,7 @@ from typing import Callable
 import chardet
 
 from src.config import settings
+from src.duplicate_keys import DuplicateKeyReporter, preprocess_lang_file
 from src.exception import ProjectStructureException, UnknownFileTypeException
 from src.log import logger
 
@@ -48,6 +49,9 @@ class FileType(Enum):
 
 
 class Conversion:
+	def __init__(self):
+		self._duplicate_reporter = DuplicateKeyReporter()
+
 	def convert(self):
 		"""local raw texts to paratranz jsons"""
 		logger.info("")
@@ -55,6 +59,8 @@ class Conversion:
 		if not DIR_ORIGINAL.exists():
 			logger.bind(filepath=DIR_ORIGINAL).error("Filepath does not exist!")
 			raise ProjectStructureException(DIR_ORIGINAL)
+
+		self._duplicate_reporter = DuplicateKeyReporter()
 
 		for root, dirs, files in os.walk(DIR_ORIGINAL, topdown=False):
 			for file in files:
@@ -88,6 +94,8 @@ class Conversion:
 				logger.bind(filepath=Path(root).relative_to(DIR_ORIGINAL)).success("Converting mod folder successfully")
 			elif Path(root).parent == DIR_ORIGINAL:
 				logger.bind(filepath=Path(root).name).success("Converting mod successfully.")
+
+		self._duplicate_reporter.finish()
 
 	@staticmethod
 	def _convert_general(filepath: Path, type_: FileType, process_function: Callable[..., list[Data]], **kwargs) -> list[Data] | None:
@@ -145,6 +153,50 @@ class Conversion:
 			translation_flag: bool = kwargs["translation_flag"]
 			translation: list[str] = kwargs["translation"]
 
+			original = preprocess_lang_file(
+				DIR_ORIGINAL / filepath,
+				original,
+				f"original/{filepath.as_posix()}",
+				self._duplicate_reporter,
+			)
+			if reference_flag:
+				reference_relative = filepath.parent / "en_US.lang"
+				reference = preprocess_lang_file(
+					DIR_REFERENCE / reference_relative,
+					reference,
+					f"reference/{reference_relative.as_posix()}",
+					self._duplicate_reporter,
+				)
+			if translation_flag:
+				translation_relative = filepath.parent / "zh_CN.lang"
+				translation = preprocess_lang_file(
+					DIR_TRANSLATION / translation_relative,
+					translation,
+					f"translation/{translation_relative.as_posix()}",
+					self._duplicate_reporter,
+				)
+
+			module_name = filepath.parts[0] if len(filepath.parts) > 1 else filepath.stem
+			self._duplicate_reporter.flush(module_name)
+
+			reference_map: dict[str, str] = {}
+			if reference_flag:
+				for line_ in reference:
+					stripped = line_.strip()
+					if not stripped or stripped.startswith("#") or "=" not in stripped:
+						continue
+					key_, value_ = stripped.split("=", 1)
+					reference_map[key_] = value_.strip()
+
+			translation_map: dict[str, str] = {}
+			if translation_flag:
+				for line_ in translation:
+					stripped = line_.strip()
+					if not stripped or stripped.startswith("#") or "=" not in stripped:
+						continue
+					key_, value_ = stripped.split("=", 1)
+					translation_map[key_] = value_.strip()
+
 			result = []
 			for idx, line in enumerate(original):
 				line = line.strip()
@@ -170,54 +222,37 @@ class Conversion:
 					context=f"{idx}"
 				)
 
-				if reference_flag:
-					potential_context = [
-						f"{data.context}\n{line_.split('=', 1)[1].strip()}"
-						for line_ in reference
-						if line_.startswith(f"{key}=")
-					]
-					data.context = potential_context[0] if potential_context else data.context
+				if reference_flag and key in reference_map:
+					data.context = f"{data.context}\n{reference_map[key]}"
 
-				if translation_flag:
-					potential_translation = [
-						f"{line_.split('=', 1)[1].strip()}"
-						for line_ in translation
-						if line_.startswith(f"{key}=")
-					]
-					data.translation = potential_translation[0] if potential_translation and potential_translation[0] != value else data.translation
+				if translation_flag and key in translation_map:
+					translation_value = translation_map[key]
+					if translation_value != value:
+						data.translation = translation_value
 
 				result.append(data)
 
 			# some keys not exist in original but do exist in reference
 			if reference_flag:
-				for line_ in reference:
-					if "=" not in line_:
-						continue
-					newkey, newvalue = line_.split("=", 1)
+				for newkey, newvalue in reference_map.items():
 					if newkey in {_.key for _ in result}:
 						continue
 					logger.debug(f"Reference has new key-values: {newkey}={newvalue}")
 
 					data = Data(
 						key=newkey,
-						original=newvalue.strip(),
+						original=newvalue,
 						translation="",
 						context="Additional in reference"
 					)
 
-					if translation_flag:
-						for line_r in translation:
-							if line_r.startswith(f"{newkey}="):
-								data.translation = line_r.split("=", 1)[1].strip()
-								break
+					if translation_flag and newkey in translation_map:
+						data.translation = translation_map[newkey]
 					result.append(data)
 
 			# some keys not exist in original but do exist in translation
 			if translation_flag:
-				for line_ in translation:
-					if "=" not in line_:
-						continue
-					newkey, newvalue = line_.split("=", 1)
+				for newkey, newvalue in translation_map.items():
 					if newkey in {_.key for _ in result}:
 						continue
 					logger.debug(f"Translation has new key-values: {newkey}={newvalue}")
@@ -225,15 +260,12 @@ class Conversion:
 					data = Data(
 						key=newkey,
 						original="MISSING",
-						translation=newvalue.strip(),
+						translation=newvalue,
 						context="Additional in translation"
 					)
 
-					if reference_flag:
-						for line_r in reference:
-							if line_r.startswith(f"{newkey}="):
-								data.context = f"{data.context}\n{line_r.split('=', 1)[1].strip()}"
-								break
+					if reference_flag and newkey in reference_map:
+						data.context = f"{data.context}\n{reference_map[newkey]}"
 					result.append(data)
 
 			return result
